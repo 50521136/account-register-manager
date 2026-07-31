@@ -958,7 +958,10 @@ class PlatformRegistrar:
         headers = _headers_with_clearance(headers, target_url, self.proxy, self.clearance_user_agent)
         resp, error = request_with_local_retry(self.session, "get", target_url, headers=headers, allow_redirects=True, verify=False)
         if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
+            # Clearance can be tied to the exact challenged URL and browser
+            # context. Solving only the auth root may return a cookie that is
+            # not valid for this authorize request.
+            bundle = self._refresh_cloudflare_clearance(target_url, index)
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
             retry_headers = _headers_with_clearance(

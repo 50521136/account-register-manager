@@ -31,6 +31,30 @@ class OpenAIRegisterFlowTests(unittest.TestCase):
         self.assertEqual(headers["sec-fetch-dest"], "document")
         self.assertEqual(headers["sec-fetch-user"], "?1")
 
+    def test_platform_authorize_refreshes_clearance_for_exact_target_url(self):
+        registrar = object.__new__(register.PlatformRegistrar)
+        registrar.proxy = ""
+        registrar.fingerprint = register.DEFAULT_BROWSER_FINGERPRINT
+        registrar.clearance_user_agent = ""
+        registrar.session = object()
+
+        target_url = (
+            "https://auth.openai.com/api/accounts/authorize?"
+            "redirect_uri=https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai&state=state-1"
+        )
+        challenge = _Response(403, {}, target_url)
+        success = _Response(200, {}, "https://auth.openai.com/email-verification")
+
+        with (
+            patch.object(registrar, "_get_authorize_url", return_value=target_url),
+            patch.object(registrar, "_refresh_cloudflare_clearance", return_value=object()) as refresh,
+            patch.object(register, "_is_cloudflare_challenge", side_effect=[True, False]),
+            patch.object(register, "request_with_local_retry", side_effect=[(challenge, ""), (success, "")]),
+        ):
+            registrar._platform_authorize("user@example.com", 1)
+
+        refresh.assert_called_once_with(target_url, 1)
+
     def test_authorize_context_preserves_server_redirect_and_state(self):
         source = (
             "https://auth.openai.com/api/accounts/authorize?"
