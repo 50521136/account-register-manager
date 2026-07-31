@@ -44,11 +44,14 @@ except Exception:
     pass
 
 auth_base = "https://auth.openai.com"
+chatgpt_base = "https://chatgpt.com"
 platform_base = "https://platform.openai.com"
 platform_oauth_client_id = "app_2SKx67EdpoN0G6j64rFvigXD"
 platform_oauth_redirect_uri = f"{platform_base}/auth/callback"
 platform_oauth_audience = "https://api.openai.com/v1"
 platform_auth0_client = "eyJuYW1lIjoiYXV0aDAtc3BhLWpzIiwidmVyc2lvbiI6IjEuMjEuMCJ9"
+chatgpt_passkey_capabilities = "11111"
+chatgpt_authorize_capabilities = "login_methods"
 REGISTER_BROWSER_PROFILES: tuple[dict[str, str], ...] = (
     {
         "impersonate": "chrome142",
@@ -190,6 +193,33 @@ def _header_fingerprint(headers: dict[str, str], fingerprint: dict[str, str] | N
     return next_headers
 
 
+def _nextauth_headers(fingerprint: dict[str, str] | None = None, referer: str = f"{chatgpt_base}/") -> dict[str, str]:
+    """Build headers for the ChatGPT NextAuth bootstrap used by the web client."""
+    headers = _header_fingerprint(common_headers, fingerprint)
+    headers.update(
+        {
+            "accept": "*/*",
+            "content-type": "application/json",
+            "origin": chatgpt_base,
+            "referer": referer,
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+        }
+    )
+    return headers
+
+
+def _chatgpt_navigation_headers(
+    fingerprint: dict[str, str] | None = None,
+    referer: str = f"{chatgpt_base}/",
+) -> dict[str, str]:
+    headers = _header_fingerprint(navigate_headers, fingerprint)
+    headers["referer"] = referer
+    headers["sec-fetch-site"] = "same-origin"
+    return headers
+
+
 def _extract_chrome_version_from_user_agent(value: str) -> tuple[str, str]:
     ua = str(value or "")
     for marker in ("Chrome/", "Chromium/", "Edg/"):
@@ -255,7 +285,6 @@ def _make_trace_headers() -> dict[str, str]:
     }
 
 
-from .utils.pkce import generate_pkce as _generate_pkce  # noqa: F401
 
 
 def _random_password(length: int = 16) -> str:
@@ -496,26 +525,51 @@ def extract_oauth_callback_params_from_url(url: str) -> dict[str, str] | None:
 def extract_continue_url(data: dict[str, Any] | None) -> str:
     if not isinstance(data, dict):
         return ""
-    direct = str(data.get("continue_url") or data.get("continueUrl") or "").strip()
-    if direct:
-        return direct
+    for key in ("continue_url", "continueUrl", "external_url", "externalUrl", "url"):
+        direct = str(data.get(key) or "").strip()
+        if direct:
+            return direct
     page = data.get("page")
     if isinstance(page, dict):
-        payload = page.get("payload")
-        if isinstance(payload, dict):
-            nested = str(
-                payload.get("continue_url")
-                or payload.get("continueUrl")
-                or payload.get("next_url")
-                or payload.get("nextUrl")
-                or ""
-            ).strip()
+        for key in ("continue_url", "continueUrl", "external_url", "externalUrl", "url"):
+            nested = str(page.get(key) or "").strip()
             if nested:
                 return nested
+        payload = page.get("payload")
+        if isinstance(payload, dict):
+            for key in ("continue_url", "continueUrl", "external_url", "externalUrl", "next_url", "nextUrl"):
+                nested = str(payload.get(key) or "").strip()
+                if nested:
+                    return nested
     session_info = data.get("oai-client-auth-session")
     if isinstance(session_info, dict):
         return str(session_info.get("continue_url") or session_info.get("continueUrl") or "").strip()
     return ""
+
+
+def _ensure_authorize_context(authorize_url: str, device_id: str, auth_session_logging_id: str, email: str) -> str:
+    """Keep the current ChatGPT auth context when normalizing a returned URL."""
+    try:
+        parsed = urlparse(authorize_url)
+        if parsed.netloc.lower() != "auth.openai.com":
+            return authorize_url
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        required = {
+            "ext-oai-did": device_id,
+            "auth_session_logging_id": auth_session_logging_id,
+            "ext-passkey-client-capabilities": chatgpt_passkey_capabilities,
+            "screen_hint": "login_or_signup",
+            "login_hint": email,
+            "ccaps": chatgpt_authorize_capabilities,
+        }
+        changed = False
+        for key, value in required.items():
+            if not params.get(key):
+                params[key] = [value]
+                changed = True
+        return parsed._replace(query=urlencode(params, doseq=True)).geturl() if changed else authorize_url
+    except Exception:
+        return authorize_url
 
 
 def _absolute_auth_url(url: str) -> str:
@@ -782,10 +836,12 @@ class PlatformRegistrar:
         self.clearance_user_agent = ""
         self.clearance_failure_reason = ""
         self.device_id = str(uuid.uuid4())
-        self.code_verifier = ""
-        self.platform_auth_code = ""
+        self.auth_session_logging_id = str(uuid.uuid4())
+        self.oai_session_id = str(uuid.uuid4())
         self.last_otp_continue_url = ""
         self.passwordless_signup = False
+        for domain in (".chatgpt.com", "chatgpt.com", ".auth.openai.com", "auth.openai.com"):
+            self.session.cookies.set("oai-did", self.device_id, domain=domain, path="/")
 
     def close(self) -> None:
         self.session.close()
@@ -800,8 +856,61 @@ class PlatformRegistrar:
         headers = _header_fingerprint(common_headers, self.fingerprint)
         headers["referer"] = referer
         headers["oai-device-id"] = self.device_id
+        headers["oai-session-id"] = self.oai_session_id
         headers.update(_make_trace_headers())
         return headers
+
+    def _get_authorize_url(self, email: str, index: int) -> str:
+        """Ask ChatGPT's NextAuth layer for the current authorize URL."""
+        csrf_url = f"{chatgpt_base}/api/auth/csrf"
+        csrf_headers = _nextauth_headers(self.fingerprint)
+        csrf_headers["oai-device-id"] = self.device_id
+        csrf_headers["oai-session-id"] = self.oai_session_id
+        csrf_resp, error = request_with_local_retry(
+            self.session,
+            "get",
+            csrf_url,
+            headers=csrf_headers,
+            allow_redirects=True,
+            verify=False,
+        )
+        if csrf_resp is None or csrf_resp.status_code != 200:
+            raise RuntimeError(error or f"chatgpt_csrf_http_{getattr(csrf_resp, 'status_code', 'unknown')}")
+        csrf_token = str(_response_json(csrf_resp).get("csrfToken") or "").strip()
+        if not csrf_token:
+            raise RuntimeError("chatgpt_csrf_missing_token")
+
+        query = urlencode(
+            {
+                "prompt": "login",
+                "ext-passkey-client-capabilities": chatgpt_passkey_capabilities,
+                "ext-oai-did": self.device_id,
+                "auth_session_logging_id": self.auth_session_logging_id,
+                "screen_hint": "login_or_signup",
+                "login_hint": email,
+            }
+        )
+        signin_url = f"{chatgpt_base}/api/auth/signin/openai?{query}"
+        signin_headers = _nextauth_headers(self.fingerprint)
+        signin_headers["content-type"] = "application/x-www-form-urlencoded"
+        signin_headers["oai-device-id"] = self.device_id
+        signin_headers["oai-session-id"] = self.oai_session_id
+        signin_resp, error = request_with_local_retry(
+            self.session,
+            "post",
+            signin_url,
+            data=urlencode({"callbackUrl": f"{chatgpt_base}/", "csrfToken": csrf_token, "json": "true"}),
+            headers=signin_headers,
+            allow_redirects=False,
+            verify=False,
+        )
+        if signin_resp is None or signin_resp.status_code != 200:
+            detail = _response_debug_detail(signin_resp)
+            raise RuntimeError(error or f"chatgpt_signin_http_{getattr(signin_resp, 'status_code', 'unknown')}, {detail}")
+        authorize_url = str(_response_json(signin_resp).get("url") or "").strip()
+        if not authorize_url:
+            raise RuntimeError("chatgpt_signin_missing_authorize_url")
+        return _ensure_authorize_context(authorize_url, self.device_id, self.auth_session_logging_id, email)
 
     def _refresh_cloudflare_clearance(self, target_url: str, index: int) -> ClearanceBundle | None:
         self.clearance_failure_reason = ""
@@ -832,37 +941,15 @@ class PlatformRegistrar:
 
     def _platform_authorize(self, email: str, index: int, screen_hint: str = "login_or_signup") -> str:
         step(index, "开始 platform authorize")
-        self.session.cookies.set("oai-did", self.device_id, domain=".auth.openai.com")
-        self.session.cookies.set("oai-did", self.device_id, domain="auth.openai.com")
-        self.code_verifier, code_challenge = _generate_pkce()
-        params = {
-            "issuer": auth_base,
-            "client_id": platform_oauth_client_id,
-            "audience": platform_oauth_audience,
-            "redirect_uri": platform_oauth_redirect_uri,
-            "device_id": self.device_id,
-            # 注册页会根据邮箱状态进入 password 或 login 流程。
-            "screen_hint": screen_hint,
-            "max_age": "0",
-            "login_hint": email,
-            "scope": "openid profile email offline_access",
-            "response_type": "code",
-            "response_mode": "query",
-            "state": secrets.token_urlsafe(32),
-            "nonce": secrets.token_urlsafe(32),
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-            "auth0Client": platform_auth0_client,
-        }
-        target_url = f"{auth_base}/api/accounts/authorize?{urlencode(params)}"
-        headers = self._navigate_headers(f"{platform_base}/")
+        target_url = self._get_authorize_url(email, index)
+        headers = _chatgpt_navigation_headers(self.fingerprint)
         headers = _headers_with_clearance(headers, target_url, self.proxy, self.clearance_user_agent)
         resp, error = request_with_local_retry(self.session, "get", target_url, headers=headers, allow_redirects=True, verify=False)
         if _is_cloudflare_challenge(resp):
             bundle = self._refresh_cloudflare_clearance(auth_base, index)
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
-            retry_headers = _headers_with_clearance(self._navigate_headers(f"{platform_base}/"), target_url, self.proxy, self.clearance_user_agent)
+            retry_headers = _headers_with_clearance(_chatgpt_navigation_headers(self.fingerprint), target_url, self.proxy, self.clearance_user_agent)
             resp, error = request_with_local_retry(self.session, "get", target_url, headers=retry_headers, allow_redirects=True, verify=False)
             if _is_cloudflare_challenge(resp):
                 raise RuntimeError(_cloudflare_block_message(resp, "Cloudflare clearance 重试仍被拦截"))
@@ -877,13 +964,15 @@ class PlatformRegistrar:
         self.passwordless_signup = "/email-verification" in final_url.lower()
         mode = "passwordless" if self.passwordless_signup else "password"
         step(index, f"platform authorize 完成[{landed or '?'}] mode={mode} url={final_url[:160]}")
+        if "/create-account/password" in final_url.lower() or "/api/accounts/user/register" in final_url.lower():
+            raise RuntimeError(f"旧密码注册流程仍被上游返回: {_safe_url_for_log(final_url)}")
         return landed
 
     def _reset_auth_cookies(self) -> None:
         jar = getattr(self.session.cookies, "jar", self.session.cookies)
         for cookie in list(jar):
             domain = str(getattr(cookie, "domain", "") or "")
-            if "auth.openai.com" not in domain:
+            if "auth.openai.com" not in domain and "chatgpt.com" not in domain:
                 continue
             try:
                 self.session.cookies.delete(
@@ -893,8 +982,8 @@ class PlatformRegistrar:
                 )
             except Exception:
                 continue
-        self.session.cookies.set("oai-did", self.device_id, domain=".auth.openai.com")
-        self.session.cookies.set("oai-did", self.device_id, domain="auth.openai.com")
+        for domain in (".chatgpt.com", "chatgpt.com", ".auth.openai.com", "auth.openai.com"):
+            self.session.cookies.set("oai-did", self.device_id, domain=domain, path="/")
 
     def _authorize_continue_login(self, email: str, index: int) -> dict:
         step(index, "提交 Microsoft 邮箱进入登录验证")
@@ -966,7 +1055,7 @@ class PlatformRegistrar:
             code = wait_for_code(mailbox, register_proxy=self.proxy)
             if not code:
                 raise RuntimeError("等待 Microsoft 登录验证码超时")
-            step(index, f"收到 Microsoft 登录验证码: {code}")
+            step(index, "收到 Microsoft 登录验证码")
             resp, error = validate_otp(self.session, self.device_id, code, self.fingerprint)
             if resp is not None and resp.status_code == 200:
                 break
@@ -979,98 +1068,15 @@ class PlatformRegistrar:
                 continue
             raise RuntimeError(error or f"passwordless_validate_otp_http_{getattr(resp, 'status_code', 'unknown')}_body={body}")
         data = _response_json(resp)
-        continue_url = str(data.get("continue_url") or "").strip() or f"{auth_base}/sign-in-with-chatgpt/platform/consent"
+        continue_url = extract_continue_url(data) or f"{auth_base}/sign-in-with-chatgpt/platform/consent"
         if _url_path(continue_url) == "/about-you":
             first_name, last_name = _random_name()
             step(index, "Microsoft 登录验证完成，需要完善账号资料")
-            self._create_account(f"{first_name} {last_name}", _random_birthdate(), index)
-            return self._exchange_registered_tokens(index)
-        step(index, "Microsoft 登录验证完成，开始换 token")
-        exchange_errors: list[str] = []
-        tokens = exchange_tokens_from_continue_url(
-            self.session,
-            self.device_id,
-            self.code_verifier,
-            continue_url,
-            self.proxy,
-            self.clearance_user_agent,
-            exchange_errors,
-            self.fingerprint,
-        )
-        if not tokens:
-            detail = "；".join(exchange_errors[-4:]) if exchange_errors else "未返回 token"
-            raise RuntimeError(f"Microsoft passwordless token 换取失败: {detail}")
-        step(index, "Microsoft passwordless token 换取完成")
-        return tokens
+            continue_url = self._create_account(f"{first_name} {last_name}", _random_birthdate(), index)
+        return self._finalize_chatgpt_session(continue_url, index)
 
-    def _start_passwordless_signup(self, index: int) -> None:
-        step(index, "开始切换 passwordless signup 并发送验证码")
-        url = f"{auth_base}/api/accounts/passwordless/send-otp"
-
-        def send():
-            headers = self._json_headers(f"{auth_base}/create-account/password")
-            headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
-            return request_with_local_retry(self.session, "post", url, headers=headers, verify=False)
-
-        resp, error = send()
-        if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
-            if bundle is None:
-                raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
-            resp, error = send()
-            if _is_cloudflare_challenge(resp):
-                raise RuntimeError(_cloudflare_block_message(resp, "Cloudflare clearance 重试仍被拦截"))
-        if resp is None or resp.status_code not in (200, 201, 204):
-            data = _response_json(resp) if resp is not None else {}
-            detail = f", detail={json.dumps(data, ensure_ascii=False)[:300]}" if data else ""
-            raise RuntimeError(error or f"passwordless_send_otp_http_{getattr(resp, 'status_code', 'unknown')}{detail}")
-        self.passwordless_signup = True
-        step(index, "passwordless signup 验证码发送完成")
-
-    def _register_user(self, email: str, password: str, index: int) -> None:
-        step(index, "开始提交注册密码")
-        url = f"{auth_base}/api/accounts/user/register"
-        headers = self._json_headers(f"{auth_base}/create-account/password")
-        headers["openai-sentinel-token"] = build_sentinel_token(self.session, self.device_id, "username_password_create", self.fingerprint)
-        headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
-        resp, error = request_with_local_retry(self.session, "post", url, json={"username": email, "password": password}, headers=headers, verify=False)
-        if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
-            if bundle is None:
-                raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
-            headers = self._json_headers(f"{auth_base}/create-account/password")
-            headers["openai-sentinel-token"] = build_sentinel_token(self.session, self.device_id, "username_password_create", self.fingerprint)
-            headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
-            resp, error = request_with_local_retry(self.session, "post", url, json={"username": email, "password": password}, headers=headers, verify=False)
-            if _is_cloudflare_challenge(resp):
-                raise RuntimeError(_cloudflare_block_message(resp, "Cloudflare clearance 重试仍被拦截"))
-        if resp is None or resp.status_code != 200:
-            data = _response_json(resp) if resp is not None else {}
-            if data.get("message") == "Failed to create account. Please try again.":
-                step(index, "注册失败提示: 邮箱域名很可能因滥用被封禁，请更换邮箱域名", "yellow")
-            detail = f", detail={json.dumps(data, ensure_ascii=False)}" if data else ""
-            raise RuntimeError(error or f"user_register_http_{getattr(resp, 'status_code', 'unknown')}{detail}")
-        step(index, "提交注册密码完成")
-
-    def _send_otp(self, index: int) -> None:
-        step(index, "开始发送验证码")
-        url = f"{auth_base}/api/accounts/email-otp/send"
-        headers = _headers_with_clearance(self._navigate_headers(f"{auth_base}/create-account/password"), url, self.proxy, self.clearance_user_agent)
-        resp, error = request_with_local_retry(self.session, "get", url, headers=headers, allow_redirects=True, verify=False)
-        if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
-            if bundle is None:
-                raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
-            headers = _headers_with_clearance(self._navigate_headers(f"{auth_base}/create-account/password"), url, self.proxy, self.clearance_user_agent)
-            resp, error = request_with_local_retry(self.session, "get", url, headers=headers, allow_redirects=True, verify=False)
-            if _is_cloudflare_challenge(resp):
-                raise RuntimeError(_cloudflare_block_message(resp, "Cloudflare clearance 重试仍被拦截"))
-        if resp is None or resp.status_code not in (200, 302):
-            raise RuntimeError(error or f"send_otp_http_{getattr(resp, 'status_code', 'unknown')}")
-        step(index, "发送验证码完成")
-
-    def _validate_otp(self, code: str, index: int) -> None:
-        step(index, f"开始校验验证码 {code}")
+    def _validate_otp(self, code: str, index: int) -> dict[str, Any]:
+        step(index, "开始校验邮箱验证码")
         resp, error = validate_otp(self.session, self.device_id, code, self.fingerprint)
         if _is_cloudflare_challenge(resp):
             bundle = self._refresh_cloudflare_clearance(auth_base, index)
@@ -1087,11 +1093,10 @@ class PlatformRegistrar:
                 pass
             raise RuntimeError(error or f"validate_otp_http_{getattr(resp, 'status_code', 'unknown')}_body={body}")
         data = _response_json(resp)
-        continue_url = extract_continue_url(data)
-        if continue_url:
-            self.last_otp_continue_url = continue_url
-            self._authorize_continue(continue_url, index)
+        self.last_otp_continue_url = extract_continue_url(data)
         step(index, "验证码校验完成")
+
+        return data
 
     def _authorize_continue(self, continue_url: str, index: int) -> None:
         url = str(continue_url or "").strip()
@@ -1129,7 +1134,7 @@ class PlatformRegistrar:
             )
         step(index, f"继续注册授权完成 url={str(getattr(resp, 'url', '') or '')[:160]}")
 
-    def _create_account(self, name: str, birthdate: str, index: int) -> None:
+    def _create_account(self, name: str, birthdate: str, index: int) -> str:
         step(index, "开始创建账号资料")
         url = f"{auth_base}/api/accounts/create_account"
         headers = self._json_headers(f"{auth_base}/about-you")
@@ -1180,28 +1185,62 @@ class PlatformRegistrar:
             detail = f", detail={json.dumps(data, ensure_ascii=False)}" if data else ""
             raise RuntimeError(error or f"create_account_http_{getattr(resp, 'status_code', 'unknown')}{detail}")
         data = _response_json(resp)
-        callback_params = (
-            extract_oauth_callback_params_from_url(str(data.get("continue_url") or "").strip())
-            or extract_oauth_callback_params_from_url(str(getattr(resp, "headers", {}).get("Location") or "").strip())
-            or extract_oauth_callback_params_from_url(str(getattr(resp, "url", "") or "").strip())
-        )
-        self.platform_auth_code = str((callback_params or {}).get("code") or "").strip()
-        if not self.platform_auth_code:
-            continue_hint = str(data.get("continue_url") or getattr(resp, "headers", {}).get("Location") or getattr(resp, "url", "") or "")
-            raise RuntimeError(f"create_account_missing_callback: continue={_safe_url_for_log(continue_hint)}")
+        continue_hint = extract_continue_url(data) or str(getattr(resp, "headers", {}).get("Location") or "").strip()
+        if not continue_hint:
+            raise RuntimeError("create_account_missing_continue_url")
         step(index, "创建账号资料完成")
+        return continue_hint
 
-    def _exchange_registered_tokens(self, index: int) -> dict:
-        step(index, "开始换 token")
-        if not self.platform_auth_code:
-            raise RuntimeError("token换取失败: 缺少 OAuth callback code")
-        exchange_errors: list[str] = []
-        tokens = request_platform_oauth_token(self.session, self.platform_auth_code, self.code_verifier, exchange_errors, self.fingerprint)
-        if not tokens:
-            detail = "；".join(exchange_errors[-3:]) if exchange_errors else "未返回 token"
-            raise RuntimeError(f"token换取失败: {detail}")
-        step(index, "token 换取完成")
-        return tokens
+    def _finalize_chatgpt_session(self, continue_url: str, index: int) -> dict:
+        """Follow the auth continuation and read the ChatGPT session token."""
+        raw_url = str(continue_url or "").strip()
+        if raw_url.startswith("/api/auth/"):
+            url = f"{chatgpt_base}{raw_url}"
+        else:
+            url = _absolute_auth_url(raw_url)
+        if not url:
+            raise RuntimeError("oauth_callback_missing_continue_url")
+        parsed = urlparse(url)
+        if parsed.netloc.lower() == "chatgpt.com" or parsed.netloc.lower().endswith(".chatgpt.com"):
+            headers = _chatgpt_navigation_headers(self.fingerprint, referer=f"{auth_base}/email-verification")
+        else:
+            headers = self._navigate_headers(f"{auth_base}/email-verification")
+        headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
+        resp, error = request_with_local_retry(
+            self.session,
+            "get",
+            url,
+            headers=headers,
+            allow_redirects=True,
+            verify=False,
+        )
+        if resp is None or resp.status_code >= 400:
+            raise RuntimeError(error or f"oauth_callback_http_{getattr(resp, 'status_code', 'unknown')}")
+
+        session_url = f"{chatgpt_base}/api/auth/session"
+        session_headers = _nextauth_headers(self.fingerprint)
+        session_headers["oai-device-id"] = self.device_id
+        session_headers["oai-session-id"] = self.oai_session_id
+        session_resp, error = request_with_local_retry(
+            self.session,
+            "get",
+            session_url,
+            headers=session_headers,
+            allow_redirects=True,
+            verify=False,
+        )
+        if session_resp is None or session_resp.status_code != 200:
+            raise RuntimeError(error or f"chatgpt_session_http_{getattr(session_resp, 'status_code', 'unknown')}")
+        data = _response_json(session_resp)
+        access_token = str(data.get("accessToken") or data.get("access_token") or "").strip()
+        if not access_token:
+            raise RuntimeError("chatgpt_session_missing_access_token")
+        step(index, "ChatGPT OAuth session 创建完成")
+        return {
+            "access_token": access_token,
+            "refresh_token": str(data.get("refreshToken") or data.get("refresh_token") or "").strip(),
+            "id_token": str(data.get("idToken") or data.get("id_token") or "").strip(),
+        }
 
     def register(self, index: int) -> dict:
         step(index, "开始创建邮箱")
@@ -1213,26 +1252,32 @@ class PlatformRegistrar:
         label = str(mailbox.get("label") or "")
         step(index, f"邮箱创建完成[{label}]: {email}")
         try:
-            password = _random_password()
+            password = ""
             first_name, last_name = _random_name()
             # authorize 可能直接发送 OTP，先记录收信边界，避免慢跳转后漏掉验证码。
             mailbox["_received_after"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
             landed = self._platform_authorize(email, index)
             if landed == "login":
                 tokens = self._passwordless_login(email, mailbox, index)
-                password = ""
             else:
-                self._register_user(email, password, index)
                 mailbox["_received_after"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
-                self._send_otp(index)
-                step(index, "开始等待注册验证码")
+                step(index, "开始等待邮箱验证码")
                 code = wait_for_code(mailbox, register_proxy=self.proxy)
                 if not code:
-                    raise RuntimeError("等待注册验证码超时")
-                step(index, f"收到注册验证码: {code}")
-                self._validate_otp(code, index)
-                self._create_account(f"{first_name} {last_name}", _random_birthdate(), index)
-                tokens = self._exchange_registered_tokens(index)
+                    raise RuntimeError("等待邮箱验证码超时")
+                step(index, "收到邮箱验证码")
+                otp_data = self._validate_otp(code, index)
+                continue_url = extract_continue_url(otp_data)
+                page = otp_data.get("page") if isinstance(otp_data, dict) else {}
+                page = page if isinstance(page, dict) else {}
+                page_type = str(page.get("type") or "").strip().lower()
+                if "about-you" in continue_url.lower() or page_type in {"about_you", "about-you"}:
+                    if continue_url:
+                        self._authorize_continue(continue_url, index)
+                    continue_url = self._create_account(f"{first_name} {last_name}", _random_birthdate(), index)
+                if not continue_url:
+                    raise RuntimeError("邮箱验证码响应缺少 continue_url")
+                tokens = self._finalize_chatgpt_session(continue_url, index)
         except Exception as error:
             mail_provider.mark_mailbox_result(mailbox, success=False, error=error)
             raise
