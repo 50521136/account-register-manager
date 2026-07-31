@@ -841,7 +841,7 @@ class PlatformRegistrar:
             "audience": platform_oauth_audience,
             "redirect_uri": platform_oauth_redirect_uri,
             "device_id": self.device_id,
-            # 官网当前的新账号流程使用 passwordless signup。
+            # 注册页会根据邮箱状态进入 password 或 login 流程。
             "screen_hint": screen_hint,
             "max_age": "0",
             "login_hint": email,
@@ -1206,17 +1206,18 @@ class PlatformRegistrar:
         label = str(mailbox.get("label") or "")
         step(index, f"邮箱创建完成[{label}]: {email}")
         try:
+            password = _random_password()
             first_name, last_name = _random_name()
             # authorize 可能直接发送 OTP，先记录收信边界，避免慢跳转后漏掉验证码。
             mailbox["_received_after"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
             landed = self._platform_authorize(email, index)
             if landed == "login":
                 tokens = self._passwordless_login(email, mailbox, index)
+                password = ""
             else:
-                if not self.passwordless_signup:
-                    mailbox["_received_after"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
-                    self._start_passwordless_signup(index)
-                step(index, "已进入 passwordless signup，不创建本地不可用的随机密码")
+                self._register_user(email, password, index)
+                mailbox["_received_after"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+                self._send_otp(index)
                 step(index, "开始等待注册验证码")
                 code = wait_for_code(mailbox, register_proxy=self.proxy)
                 if not code:
@@ -1231,7 +1232,7 @@ class PlatformRegistrar:
         mail_provider.mark_mailbox_result(mailbox, success=True)
         return {
             "email": email,
-            "password": "",
+            "password": password,
             "access_token": str(tokens.get("access_token") or "").strip(),
             "refresh_token": str(tokens.get("refresh_token") or "").strip(),
             "id_token": str(tokens.get("id_token") or "").strip(),
