@@ -1102,7 +1102,8 @@ class PlatformRegistrar:
         step(index, "开始校验邮箱验证码")
         resp, error = validate_otp(self.session, self.device_id, code, self.fingerprint)
         if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
+            otp_url = f"{auth_base}/api/accounts/email-otp/validate"
+            bundle = self._refresh_cloudflare_clearance(otp_url, index)
             if bundle is not None:
                 step(index, "验证码校验被 Cloudflare 拦截，已刷新 clearance，准备重试", "yellow")
                 resp, error = validate_otp(self.session, self.device_id, code, self.fingerprint)
@@ -1143,7 +1144,7 @@ class PlatformRegistrar:
         step(index, "开始继续注册授权")
         resp, error = send()
         if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
+            bundle = self._refresh_cloudflare_clearance(url, index)
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
             resp, error = send()
@@ -1179,7 +1180,7 @@ class PlatformRegistrar:
         headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
         resp, error = request_with_local_retry(self.session, "post", url, json={"name": name, "birthdate": birthdate}, headers=headers, verify=False)
         if _is_cloudflare_challenge(resp):
-            bundle = self._refresh_cloudflare_clearance(auth_base, index)
+            bundle = self._refresh_cloudflare_clearance(url, index)
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
             headers = self._json_headers(f"{auth_base}/about-you")

@@ -55,6 +55,34 @@ class OpenAIRegisterFlowTests(unittest.TestCase):
 
         refresh.assert_called_once_with(target_url, 1)
 
+    def test_validate_otp_refreshes_clearance_for_otp_endpoint(self):
+        registrar = object.__new__(register.PlatformRegistrar)
+        registrar.session = object()
+        registrar.device_id = "device-1"
+        registrar.fingerprint = register.DEFAULT_BROWSER_FINGERPRINT
+        registrar.proxy = ""
+        registrar.clearance_failure_reason = ""
+        registrar.clearance_user_agent = ""
+        registrar.last_otp_continue_url = ""
+
+        challenge = _Response(403, {}, "https://auth.openai.com/api/accounts/email-otp/validate")
+        success = _Response(
+            200,
+            {"external_url": "https://auth.openai.com/about-you"},
+            "https://auth.openai.com/api/accounts/email-otp/validate",
+        )
+        otp_url = "https://auth.openai.com/api/accounts/email-otp/validate"
+
+        with (
+            patch.object(register, "validate_otp", side_effect=[(challenge, ""), (success, "")]),
+            patch.object(registrar, "_refresh_cloudflare_clearance", return_value=object()) as refresh,
+            patch.object(register, "_is_cloudflare_challenge", side_effect=[True, False]),
+        ):
+            result = registrar._validate_otp("123456", 1)
+
+        self.assertEqual(result["external_url"], "https://auth.openai.com/about-you")
+        refresh.assert_called_once_with(otp_url, 1)
+
     def test_authorize_context_preserves_server_redirect_and_state(self):
         source = (
             "https://auth.openai.com/api/accounts/authorize?"
