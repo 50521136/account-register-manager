@@ -218,6 +218,8 @@
           <label>目标剩余额度<input id="target_quota" type="number" min="1" value="100"></label>
           <label>目标可用账号<input id="target_available" type="number" min="1" value="10"></label>
           <label>检查间隔秒<input id="check_interval" type="number" min="1" value="5"></label>
+          <label>连续失败阈值<input id="failure_backoff_threshold" type="number" min="0" value="3"></label>
+          <label>失败等待秒数<input id="failure_backoff_seconds" type="number" min="0" value="60"></label>
           <label>运行状态<input id="registerState" readonly></label>
         </div>
 
@@ -880,7 +882,7 @@ async function loadRegister() {
   setDirtyHint(registerDirty);
 }
 function hydrateRegisterForm(cfg) {
-  for (const key of ["mode", "total", "threads", "proxy", "target_quota", "target_available", "check_interval"]) $(key).value = cfg[key] ?? "";
+  for (const key of ["mode", "total", "threads", "proxy", "target_quota", "target_available", "check_interval", "failure_backoff_threshold", "failure_backoff_seconds"]) $(key).value = cfg[key] ?? "";
   $("proxy_source").value = cfg.proxy_source || "custom";
   $("proxy_pool_mode").value = cfg.proxy_pool_mode || "random";
   fillProxySelect($("proxy_id"), cfg.proxy_id || "", true);
@@ -1304,6 +1306,8 @@ async function saveRegister() {
     target_quota: Number($("target_quota").value || 1),
     target_available: Number($("target_available").value || 1),
     check_interval: Number($("check_interval").value || 5),
+    failure_backoff_threshold: Number($("failure_backoff_threshold").value || 0),
+    failure_backoff_seconds: Number($("failure_backoff_seconds").value || 0),
     mail: readMailFromForm()
   };
   await api("/api/register", { method: "POST", body: JSON.stringify(body) });
@@ -1462,7 +1466,7 @@ async function copyCpaExample() {
 });
 document.addEventListener("input", (event) => { if (event.target && event.target.closest && event.target.closest(".provider")) updateMailJson(); });
 document.addEventListener("change", (event) => { if (event.target && event.target.closest && event.target.closest(".provider")) updateMailJson(); });
-["mode", "total", "threads", "proxy", "proxy_source", "proxy_pool_mode", "proxy_id", "target_quota", "target_available", "check_interval"].forEach((id) => {
+["mode", "total", "threads", "proxy", "proxy_source", "proxy_pool_mode", "proxy_id", "target_quota", "target_available", "check_interval", "failure_backoff_threshold", "failure_backoff_seconds"].forEach((id) => {
   document.addEventListener("input", (event) => { if (event.target && event.target.id === id) setRegisterDirty(true); });
   document.addEventListener("change", (event) => { if (event.target && event.target.id === id) setRegisterDirty(true); });
 });

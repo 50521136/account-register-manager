@@ -197,10 +197,13 @@ class AccountService:
             has_full_tokens = access_token and refresh_token and id_token
             has_microsoft_token = session_token or (email and password)
 
-            if not has_full_tokens and not has_microsoft_token:
+            # A newly created web session may expose only an access token.
+            # Keep it exportable instead of silently omitting it from the
+            # management auth-files listing.
+            if not access_token and not has_microsoft_token:
                 continue
 
-            if has_full_tokens:
+            if access_token:
                 access_claims = _decode_jwt_payload(access_token)
                 id_claims = _decode_jwt_payload(id_token)
                 access_auth = access_claims.get("https://api.openai.com/auth") if isinstance(access_claims.get("https://api.openai.com/auth"), dict) else {}

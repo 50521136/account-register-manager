@@ -84,6 +84,19 @@ Content-Type: application/json
 
 No upload is attempted when the target list is empty.
 
+Registration failure backoff can be configured through `POST /api/register`:
+
+```json
+{
+  "failure_backoff_threshold": 3,
+  "failure_backoff_seconds": 60
+}
+```
+
+This pauses after three consecutive failed jobs. Set either value to `0` to
+disable the backoff. The `/v0/management/auth-files` listing includes stored
+accounts with an access token even when refresh or ID tokens are unavailable.
+
 ## Sync Registration Sources
 
 When the upstream project changes registration code, run this from the repository root:

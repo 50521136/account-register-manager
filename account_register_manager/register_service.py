@@ -42,6 +42,8 @@ def _default_config() -> dict:
         "target_quota": 100,
         "target_available": 10,
         "check_interval": 5,
+        "failure_backoff_threshold": 3,
+        "failure_backoff_seconds": 60,
         "enabled": False,
         "stats": {
             "success": 0,
@@ -69,6 +71,8 @@ def _normalize(raw: dict) -> dict:
     cfg["target_quota"] = max(1, int(cfg.get("target_quota") or 1))
     cfg["target_available"] = max(1, int(cfg.get("target_available") or 1))
     cfg["check_interval"] = max(1, int(cfg.get("check_interval") or 5))
+    cfg["failure_backoff_threshold"] = min(1000, max(0, int(cfg.get("failure_backoff_threshold") or 0)))
+    cfg["failure_backoff_seconds"] = min(86400, max(0, int(cfg.get("failure_backoff_seconds") or 0)))
     cfg["proxy"] = str(cfg.get("proxy") or "").strip()
     source = str(cfg.get("proxy_source") or "custom").strip().lower()
     cfg["proxy_source"] = source if source in {"custom", "pool"} else "custom"
@@ -281,6 +285,7 @@ class RegisterService:
     def _run(self) -> None:
         threads = int(self.get()["threads"])
         submitted, done, success, fail = 0, 0, 0, 0
+        consecutive_failures = 0
         with ThreadPoolExecutor(max_workers=threads) as executor:
             futures = set()
             while True:
@@ -302,12 +307,37 @@ class RegisterService:
                     done += 1
                     try:
                         result = future.result()
-                        success += 1 if result.get("ok") else 0
-                        fail += 0 if result.get("ok") else 1
+                        if result.get("ok"):
+                            success += 1
+                            consecutive_failures = 0
+                        else:
+                            fail += 1
+                            consecutive_failures += 1
                         if result.get("ok"):
                             self._upload_registered_account(result)
                     except Exception:
                         fail += 1
+                        consecutive_failures += 1
+                cfg = self.get()
+                threshold = int(cfg.get("failure_backoff_threshold") or 0)
+                backoff_seconds = int(cfg.get("failure_backoff_seconds") or 0)
+                if (
+                    cfg.get("enabled")
+                    and threshold > 0
+                    and backoff_seconds > 0
+                    and consecutive_failures >= threshold
+                ):
+                    self._append_log(
+                        f"连续注册失败 {consecutive_failures} 次，暂停 {backoff_seconds} 秒后继续",
+                        "yellow",
+                    )
+                    deadline = time.monotonic() + backoff_seconds
+                    while self.get().get("enabled"):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(0.5, remaining))
+                    consecutive_failures = 0
         self._bump(running=0, done=done, success=success, fail=fail, finished_at=_now())
         with self._lock:
             self._config["enabled"] = False
