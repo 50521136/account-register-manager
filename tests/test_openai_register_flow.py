@@ -19,6 +19,18 @@ class _Response:
 
 
 class OpenAIRegisterFlowTests(unittest.TestCase):
+    def test_auth_navigation_headers_are_cross_site(self):
+        headers = register._auth_navigation_headers(
+            register.DEFAULT_BROWSER_FINGERPRINT,
+            referer="https://chatgpt.com/",
+        )
+
+        self.assertEqual(headers["referer"], "https://chatgpt.com/")
+        self.assertEqual(headers["sec-fetch-site"], "cross-site")
+        self.assertEqual(headers["sec-fetch-mode"], "navigate")
+        self.assertEqual(headers["sec-fetch-dest"], "document")
+        self.assertEqual(headers["sec-fetch-user"], "?1")
+
     def test_authorize_context_preserves_server_redirect_and_state(self):
         source = (
             "https://auth.openai.com/api/accounts/authorize?"

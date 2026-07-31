@@ -220,6 +220,17 @@ def _chatgpt_navigation_headers(
     return headers
 
 
+def _auth_navigation_headers(
+    fingerprint: dict[str, str] | None = None,
+    referer: str = f"{chatgpt_base}/",
+) -> dict[str, str]:
+    """Build browser navigation headers for a ChatGPT -> Auth cross-site hop."""
+    headers = _header_fingerprint(navigate_headers, fingerprint)
+    headers["referer"] = referer
+    headers["sec-fetch-site"] = "cross-site"
+    return headers
+
+
 def _extract_chrome_version_from_user_agent(value: str) -> tuple[str, str]:
     ua = str(value or "")
     for marker in ("Chrome/", "Chromium/", "Edg/"):
@@ -942,14 +953,20 @@ class PlatformRegistrar:
     def _platform_authorize(self, email: str, index: int, screen_hint: str = "login_or_signup") -> str:
         step(index, "开始 platform authorize")
         target_url = self._get_authorize_url(email, index)
-        headers = _chatgpt_navigation_headers(self.fingerprint)
+        # This request crosses from chatgpt.com to auth.openai.com.
+        headers = _auth_navigation_headers(self.fingerprint, referer=f"{chatgpt_base}/")
         headers = _headers_with_clearance(headers, target_url, self.proxy, self.clearance_user_agent)
         resp, error = request_with_local_retry(self.session, "get", target_url, headers=headers, allow_redirects=True, verify=False)
         if _is_cloudflare_challenge(resp):
             bundle = self._refresh_cloudflare_clearance(auth_base, index)
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
-            retry_headers = _headers_with_clearance(_chatgpt_navigation_headers(self.fingerprint), target_url, self.proxy, self.clearance_user_agent)
+            retry_headers = _headers_with_clearance(
+                _auth_navigation_headers(self.fingerprint, referer=f"{chatgpt_base}/"),
+                target_url,
+                self.proxy,
+                self.clearance_user_agent,
+            )
             resp, error = request_with_local_retry(self.session, "get", target_url, headers=retry_headers, allow_redirects=True, verify=False)
             if _is_cloudflare_challenge(resp):
                 raise RuntimeError(_cloudflare_block_message(resp, "Cloudflare clearance 重试仍被拦截"))
@@ -958,6 +975,9 @@ class PlatformRegistrar:
             detail = f": {err.get('code', '')} - {err.get('message', '')}".strip(" -") if err else ""
             debug = _response_debug_detail(resp)
             status = getattr(resp, "status_code", "unknown")
+            final_url = str(getattr(resp, "url", "") or "")
+            if status == 400 and "/email-verification" in final_url.lower():
+                raise RuntimeError(error or f"platform_authorize_email_verification_http_400, {debug}")
             raise RuntimeError(error or f"platform_authorize_http_{status}{detail}, {debug}")
         landed = _authorize_landed_page(resp)
         final_url = str(getattr(resp, "url", "") or "")
