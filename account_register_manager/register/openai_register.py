@@ -1072,6 +1072,13 @@ class PlatformRegistrar:
     def _validate_otp(self, code: str, index: int) -> None:
         step(index, f"开始校验验证码 {code}")
         resp, error = validate_otp(self.session, self.device_id, code, self.fingerprint)
+        if _is_cloudflare_challenge(resp):
+            bundle = self._refresh_cloudflare_clearance(auth_base, index)
+            if bundle is not None:
+                step(index, "验证码校验被 Cloudflare 拦截，已刷新 clearance，准备重试", "yellow")
+                resp, error = validate_otp(self.session, self.device_id, code, self.fingerprint)
+            if _is_cloudflare_challenge(resp):
+                raise RuntimeError(_cloudflare_block_message(resp, "验证码校验仍被 Cloudflare 拦截", reason=self.clearance_failure_reason))
         if resp is None or resp.status_code != 200:
             body = ""
             try:
@@ -1241,12 +1248,46 @@ class PlatformRegistrar:
         }
 
 
+def _resolve_worker_proxy() -> str:
+    source = str(config.get("proxy_source") or "custom").strip().lower()
+    if source != "pool":
+        return str(config.get("proxy") or "").strip()
+    from account_register_manager.proxy_pool_service import proxy_pool_service
+
+    return proxy_pool_service.pick(
+        mode=str(config.get("proxy_pool_mode") or "random"),
+        proxy_id=str(config.get("proxy_id") or "").strip(),
+    )
+
+
+def _should_retry_registration(error: object) -> bool:
+    text = str(error or "").lower()
+    return "user_register_http_400" in text and "account_creation_failed" in text
+
+
 def worker(index: int) -> dict:
     start = time.time()
-    registrar = PlatformRegistrar(config["proxy"])
+    registrar = None
     try:
         step(index, "任务启动")
-        result = registrar.register(index)
+        result = None
+        last_error: Exception | None = None
+        for attempt in range(1, 4):
+            registrar = PlatformRegistrar(_resolve_worker_proxy())
+            try:
+                if attempt > 1:
+                    step(index, f"账号创建被上游拒绝，已更换邮箱/代理，第 {attempt} 次重试", "yellow")
+                result = registrar.register(index)
+                break
+            except Exception as error:
+                last_error = error
+                if not _should_retry_registration(error) or attempt >= 3:
+                    raise
+                time.sleep(1)
+            finally:
+                registrar.close()
+        if result is None:
+            raise last_error or RuntimeError("注册未返回结果")
         cost = time.time() - start
         access_token = str(result["access_token"])
         account_service.add_account_items([result])
@@ -1266,5 +1307,3 @@ def worker(index: int) -> dict:
             stats["fail"] += 1
         log(f"任务{index} 注册失败，本次耗时{cost:.1f}s，原因: {e}", "red")
         return {"ok": False, "index": index, "error": str(e)}
-    finally:
-        registrar.close()
