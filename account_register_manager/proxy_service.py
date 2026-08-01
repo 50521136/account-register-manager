@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from typing import Any, Mapping
+from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import unquote, urlparse
 
@@ -228,6 +229,25 @@ class FlareSolverrClearanceProvider:
         try:
             with urllib_request.urlopen(request, timeout=timeout + 5) as response:
                 raw = response.read()
+        except urllib_error.HTTPError as exc:
+            detail = ""
+            try:
+                error_raw = exc.read()
+            except Exception:
+                error_raw = b""
+            if error_raw:
+                try:
+                    error_data = json.loads(error_raw.decode("utf-8", errors="replace"))
+                    if isinstance(error_data, dict):
+                        detail = str(error_data.get("message") or error_data.get("error") or "")
+                    else:
+                        detail = str(error_data)
+                except Exception:
+                    detail = error_raw.decode("utf-8", errors="replace").strip()
+            if len(detail) > 500:
+                detail = detail[:500] + "..."
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"FlareSolverr request failed: HTTP {exc.code}{suffix}") from exc
         except Exception as exc:
             raise RuntimeError(f"FlareSolverr request failed: {exc}") from exc
 
