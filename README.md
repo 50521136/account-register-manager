@@ -46,8 +46,17 @@ Open `http://127.0.0.1:8010/`. The compose file mounts:
 - `./config.json` to persist settings
 - `./data` to persist account pool and registration settings
 
-FlareSolverr is not bundled. Deploy it separately, then enable it in Settings and enter its external URL.
-Authenticated proxies use a temporary FlareSolverr session; `socks5h://` proxy URLs are converted to `socks5://` for FlareSolverr.
+The Docker Compose deployment includes FlareSolverr. The Compose file expects an existing Docker network named `deploy_default`, which should also contain the proxy container used by registration (for example `chatgpt2api-warp-proxy`). Both the manager and FlareSolverr are attached to that network, so the manager can use `http://flaresolverr:8191` and FlareSolverr can reach the proxy by its Docker service name.
+
+Create the shared network once if it does not already exist, then deploy:
+
+```powershell
+docker network inspect deploy_default *> $null
+if ($LASTEXITCODE -ne 0) { docker network create deploy_default }
+docker compose up -d --build
+```
+
+If the network already exists, `docker network create deploy_default` is not needed. In Settings, enable FlareSolverr and use `http://flaresolverr:8191` as its URL. Authenticated proxies use a temporary FlareSolverr session; `socks5h://` proxy URLs are converted to `socks5://` for FlareSolverr.
 
 You can also override the login key with an environment variable:
 

@@ -9,9 +9,28 @@ services:
     environment:
       ACCOUNT_REGISTER_AUTH_KEY: "${ACCOUNT_REGISTER_AUTH_KEY:-}"
       ACCOUNT_REGISTER_FLARESOLVERR_ENABLED: "${ACCOUNT_REGISTER_FLARESOLVERR_ENABLED:-}"
-      ACCOUNT_REGISTER_FLARESOLVERR_URL: "${ACCOUNT_REGISTER_FLARESOLVERR_URL:-}"
+      ACCOUNT_REGISTER_FLARESOLVERR_URL: "${ACCOUNT_REGISTER_FLARESOLVERR_URL:-http://flaresolverr:8191}"
       ACCOUNT_REGISTER_FLARESOLVERR_TIMEOUT_SECONDS: "${ACCOUNT_REGISTER_FLARESOLVERR_TIMEOUT_SECONDS:-}"
       ACCOUNT_REGISTER_FLARESOLVERR_REFRESH_INTERVAL_SECONDS: "${ACCOUNT_REGISTER_FLARESOLVERR_REFRESH_INTERVAL_SECONDS:-}"
     volumes:
       - ./config.json:/app/config.json
       - ./data:/app/data
+    networks:
+      - default
+      - deploy_default
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: "${FLARESOLVERR_LOG_LEVEL:-info}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      HEADLESS: "${FLARESOLVERR_HEADLESS:-true}"
+      TEST_URL: "${FLARESOLVERR_TEST_URL:-https://www.google.com}"
+    networks:
+      - deploy_default
+
+networks:
+  deploy_default:
+    external: true
