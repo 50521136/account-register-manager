@@ -1233,6 +1233,14 @@ class PlatformRegistrar:
             if data.get("message") == "Failed to create account. Please try again.":
                 step(index, "创建账号失败提示: 邮箱域名很可能因滥用被封禁，请更换邮箱域名", "yellow")
             detail = f", detail={json.dumps(data, ensure_ascii=False)}" if data else ""
+            if resp is not None:
+                err_info = (data.get("error") if isinstance(data.get("error"), dict) else {})
+                if str(err_info.get("code") or "").strip().lower() == "unsupported_country":
+                    step(
+                        index,
+                        "创建账号被拒: 出口 IP 所在国家/地区不受支持(unsupported_country)，请检查代理出口 IP 是否为 OpenAI 支持地区",
+                        "yellow",
+                    )
             raise RuntimeError(error or f"create_account_http_{getattr(resp, 'status_code', 'unknown')}{detail}")
         data = _response_json(resp)
         continue_hint = extract_continue_url(data) or str(getattr(resp, "headers", {}).get("Location") or "").strip()
@@ -1376,7 +1384,12 @@ def _resolve_worker_proxy() -> str:
 
 def _should_retry_registration(error: object) -> bool:
     text = str(error or "").lower()
-    return "user_register_http_400" in text and "account_creation_failed" in text
+    if "user_register_http_400" in text and "account_creation_failed" in text:
+        return True
+    # 创建账号时出口 IP 国家/地区不被支持：配合代理池可自动换代理重试。
+    if "create_account_http_403" in text and "unsupported_country" in text:
+        return True
+    return False
 
 
 def worker(index: int) -> dict:
